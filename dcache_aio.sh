@@ -17,6 +17,11 @@
 # and configures it with the account of the test user, for root and for the user
 # who started the script with sudo. It does the same for Rclone, with a remote called 'dcache:'.
 #
+# Besides WebDAV and the frontend, there are xrootd, dCap and FTP doors. They only listen on
+# localhost, and the firewall is not opened for them: xrootd and dCap are anonymous and
+# read-only, and FTP asks for the password of the test user (in clear text) and is read-only.
+# The script installs their clients xrdcp and dccp; curl can use FTP.
+#
 # At the end, it tests dCache with the integration tests of Ada, and shows the result.
 #
 # The script installs its own PostgreSQL version. It exits if another
@@ -729,6 +734,27 @@ function update_rclone_config {
     fi
 }
 
+# Rclone, xrdcp and dccp come from EPEL on EL, and from the universe component on Ubuntu.
+# Enable those once, if they aren't yet.
+extra_repos_enabled=false
+function enable_extra_repos {
+    [ "$extra_repos_enabled" = true ] && return 0
+    extra_repos_enabled=true
+    if [ "$os_family" = el ] && ! rpm -q epel-release > /dev/null 2>&1; then
+        # epel-release recommends SELinux policy modules for EPEL packages. Our packages don't need
+        # them, and rebuilding the SELinux policy may fail. It also suggests to enable the CRB
+        # repository; they don't need that either.
+        dnf install -y --setopt=install_weak_deps=False epel-release
+    fi
+    # Rclone is in universe, so if apt doesn't know it, universe is not enabled
+    if [ "$os_id" = ubuntu ] && ! apt-cache show rclone > /dev/null 2>&1; then
+        log "Enabling the universe component of Ubuntu"
+        install_packages software-properties-common
+        add-apt-repository -y universe
+        apt_updated=false
+    fi
+}
+
 # Run the integration tests of Ada (the version we installed) against this dCache, as user tester.
 # They test dozens of functions of dCache: namespace, labels, checksums, staging, transfers etc.
 # Returns 0 if the tests passed, 1 if they failed, and 2 if they could not run.
@@ -1010,6 +1036,8 @@ case "$os_family" in
         # httpd-tools provides htpasswd, nmap-ncat provides nc
         htpasswd_packages=(httpd-tools)
         netcat_packages=(nmap-ncat)
+        # xrdcp and dccp, from EPEL
+        protocol_client_packages=(xrootd-client dcap)
         # maven-openjdk21 makes Maven use Java 21; without it, Maven installs another Java version.
         # rpmbuild (from rpm-build) makes the rpm.
         build_packages=(git maven maven-openjdk21 java-21-openjdk-devel rpm-build)
@@ -1043,6 +1071,8 @@ case "$os_family" in
         # apache2-utils provides htpasswd, netcat-openbsd provides nc
         htpasswd_packages=(apache2-utils)
         netcat_packages=(netcat-openbsd)
+        # xrdcp and dccp; on Ubuntu from universe
+        protocol_client_packages=(xrootd-client dcap)
         # dpkg-buildpackage (from dpkg-dev) makes the deb. It always needs build-essential, even though
         # dCache has nothing to compile; the others are what it needs for dCache.
         # Java 21 is installed before these, so that Maven doesn't install another Java version.
@@ -1650,6 +1680,19 @@ dcache.broker.scheme = core
 
 [dCacheDomain/frontend]
 [dCacheDomain/bulk]
+
+# Doors for xrootd, dCap and FTP, only on localhost: the firewall is not opened for them.
+# xrootd and dCap are anonymous (user nobody) and read-only.
+[dCacheDomain/xrootd]
+ xrootd.net.listen = 127.0.0.1
+ xrootd.plugins = gplazma:none,authz:none
+ xrootd.authz.anonymous-operations = READONLY
+[dCacheDomain/dcap]
+ dcap.net.listen = 127.0.0.1
+ dcap.authz.anonymous-operations = READONLY
+# Plain FTP sends the password in clear text, so dCache makes it read-only.
+[dCacheDomain/ftp]
+ ftp.net.listen = 127.0.0.1
 EOF
 
 fi
@@ -1868,19 +1911,7 @@ fi
 log "Installing Rclone"
 rclone_users=()
 if ! command -v rclone > /dev/null; then
-    if [ "$os_family" = el ]; then
-        # epel-release recommends SELinux policy modules for EPEL packages. Rclone doesn't need them,
-        # and rebuilding the SELinux policy may fail. It also suggests to enable the CRB repository;
-        # Rclone doesn't need that either.
-        dnf install -y --setopt=install_weak_deps=False epel-release
-    fi
-    # On Ubuntu, Rclone is in the universe component, which may not be enabled
-    if [ "$os_id" = ubuntu ] && ! apt-cache show rclone > /dev/null 2>&1; then
-        log "Enabling the universe component of Ubuntu, for Rclone"
-        install_packages software-properties-common
-        add-apt-repository -y universe
-        apt_updated=false
-    fi
+    enable_extra_repos
     install_packages rclone
 fi
 if command -v rclone > /dev/null; then
@@ -1894,6 +1925,14 @@ if command -v rclone > /dev/null; then
 else
     log "Installing Rclone failed. Continuing without it."
 fi
+
+# Install xrdcp and dccp, for the xrootd and dCap doors. One at a time, so that one that a
+# platform doesn't have doesn't stop the other. Like Rclone, they're not essential.
+log "Installing the clients for xrootd and dCap"
+enable_extra_repos
+for package in "${protocol_client_packages[@]}"; do
+    install_packages "$package" || log "Installing $package failed. Continuing without it."
+done
 
 # Test the installation. If this fails, we still show how to use dCache, with a warning.
 ada_tests=2
@@ -1943,6 +1982,11 @@ if [ "${#rclone_users[@]}" -gt 0 ]; then
     echo "rclone copy README.md dcache:/home/tester/rclone-test"
     echo "rclone ls dcache:/home/tester"
 fi
+echo
+echo "On this server, you can also use xrootd, dCap (both anonymous and read-only) and FTP (read-only):"
+command -v xrdcp > /dev/null && echo "xrdcp root://localhost:1094//home/tester/README.md /tmp/README-xrootd.md"
+command -v dccp > /dev/null && echo "dccp dcap://localhost:22125/home/tester/README.md /tmp/README-dcap.md"
+echo "curl -u tester:$PASSWD -o /tmp/README-ftp.md ftp://localhost:22126/%2Fhome/tester/README.md"
 echo
 echo "dCacheView, the web interface, is available at: https://localhost:3880/"
 echo "or, if this server can be reached from outside, at: https://<hostname>:3880/"

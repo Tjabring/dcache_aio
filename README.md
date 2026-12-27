@@ -18,6 +18,7 @@ Features:
 - Generates a host certificate, unless `/etc/grid-security/hostcert.pem` and `hostkey.pem` already exist; an existing pair is reused (see [Host certificate](#host-certificate)).
 - Sets up a webdav door with https
 - Sets up a frontend/api door with https
+- Sets up xrootd, dCap and FTP doors, only on localhost and read-only, and installs `xrdcp` and `dccp` (see [xrootd, dCap and FTP](#xrootd-dcap-and-ftp))
 - Installs [Ada](https://github.com/sara-nl/dcache-pyclient), a command line client for the dCache API
 - Installs [Rclone](https://rclone.org/), with a remote called `dcache:`
 - Tests the installation with the integration tests of Ada (see [Testing](#testing))
@@ -178,6 +179,30 @@ Rclone checks the host certificate, because the system trusts the CA that signed
 [Host certificate](#host-certificate)). If you use your own self-signed certificate, add it to
 the certificates that the system trusts, or Rclone refuses it.
 
+## xrootd, dCap and FTP
+
+Besides WebDAV and the frontend, the script sets up doors for xrootd (port 1094), dCap
+(port 22125) and FTP (port 22126). They only listen on `localhost`, and the firewall is not
+opened for them, so you can only use them on the server itself. All three are read-only:
+
+- xrootd and dCap are anonymous: dCache uses them as user `nobody`, who can read files that
+  are readable for everyone.
+- FTP asks for the account of the test user. Plain FTP sends the password in clear text, so
+  dCache makes it read-only.
+
+The script installs the clients `xrdcp` (package `xrootd-client`) and `dccp` (package `dcap`),
+from EPEL on EL and from the distribution on Debian and Ubuntu. If one can't be installed, the
+script continues without it. curl can use FTP.
+
+    xrdcp root://localhost:1094//home/tester/README.md /tmp/README-xrootd.md
+    dccp dcap://localhost:22125/home/tester/README.md /tmp/README-dcap.md
+    curl -u tester:<password> -o /tmp/README-ftp.md ftp://localhost:22126/%2Fhome/tester/README.md
+
+`%2F` makes the FTP path absolute; without it, curl takes it relative to `/home/tester`.
+
+GridFTP needs X.509 certificates for the users, so the script doesn't set it up. dCache has no
+SMB door.
+
 ## dCacheView
 
 The web interface, dCacheView, is available at https://localhost:3880/, or at
@@ -224,7 +249,8 @@ server, as the user who ran `dcache_aio.sh` with `sudo`:
     .github/ci/test-installation.sh <password> [<fake tape directory>]
 
 It checks that all dCache services run and the pools are open, and that the system trusts the
-host certificate. It uploads and downloads files with WebDAV, Ada and Rclone, creates a directory
+host certificate. It uploads and downloads files with WebDAV, Ada and Rclone, downloads one with xrootd, dCap
+and FTP (and checks that these refuse uploads), creates a directory
 and moves and deletes files with WebDAV, compares the Adler-32 checksum that dCache gives with
 its own, asks the frontend API who the user is and what is in `/home/tester`, downloads a file
 with a download-only macaroon (and checks that it can't upload), and checks that dCacheView

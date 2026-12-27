@@ -5,8 +5,9 @@ Guidance for AI coding agents working on this repository.
 ## Purpose
 
 `dcache_aio.sh` sets up a dCache all-in-one test server: PostgreSQL, dCache,
-firewall rules, a host certificate, WebDAV and frontend doors (https), a test
-user, and optionally a fake tape backend (`--hsmbase`).
+firewall rules, a host certificate, WebDAV and frontend doors (https), read-only
+xrootd, dCap and FTP doors on localhost, a test user, and optionally a fake tape
+backend (`--hsmbase`).
 
 It is meant for test systems only. Never for production.
 
