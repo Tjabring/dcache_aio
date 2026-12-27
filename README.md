@@ -223,9 +223,16 @@ server, as the user who ran `dcache_aio.sh` with `sudo`:
 
     .github/ci/test-installation.sh <password> [<fake tape directory>]
 
-It uploads and downloads files with WebDAV, Ada and Rclone, checks that dCacheView answers,
-and, with a fake tape directory, checks that a file in `/home/tester/tape` is flushed to it,
-and staged from it when the copy on disk is gone.
+It checks that all dCache services run and the pools are open, and that the system trusts the
+host certificate. It uploads and downloads files with WebDAV, Ada and Rclone, creates a directory
+and moves and deletes files with WebDAV, compares the Adler-32 checksum that dCache gives with
+its own, asks the frontend API who the user is and what is in `/home/tester`, downloads a file
+with a download-only macaroon (and checks that it can't upload), and checks that dCacheView
+answers. With a fake tape directory, it checks that a file in `/home/tester/tape` is flushed to it,
+and staged from it when the copy on disk is gone. At the end, it checks that access is denied with
+a wrong password, without a password, and outside `/home/tester`. It waits 11 seconds before each
+of these requests: after a few refused requests, the WebDAV door blocks the client for 20 seconds
+(HTTP 429). The script needs `sudo` for the admin interface.
 
 For every pull request that changes the script, GitHub Actions installs dCache this way in
 fresh AlmaLinux 9 and 10, Debian 12 and 13, and Ubuntu 24.04 and 26.04 VMs, with `--dcache-version=latest --yes`,

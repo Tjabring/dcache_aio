@@ -4,9 +4,9 @@
 # Usage: test-installation.sh <password of the test user> [<fake tape directory>]
 #
 # Run it on the dCache server, as the user who ran dcache_aio.sh with sudo:
-# Ada and Rclone are configured for that user. With a fake tape directory (--hsmbase),
-# it also checks that a file written to /home/tester/tape arrives there, and that dCache
-# stages it when the copy on disk is gone; that needs sudo.
+# Ada and Rclone are configured for that user. It needs sudo for the admin interface.
+# With a fake tape directory (--hsmbase), it also checks that a file written
+# to /home/tester/tape arrives there, and that dCache stages it when the copy on disk is gone.
 # It uploads a few test files to /home/tester, with a new name on every run.
 
 set -uo pipefail
@@ -14,6 +14,7 @@ set -uo pipefail
 passwd="$1"
 hsmbase="${2:-}"
 webdav="https://localhost:2880"
+api="https://localhost:3880/api/v1"
 failures=0
 # The pnfsid of the file that test_tape_flush wrote to fake tape, for test_tape_stage
 tape_pnfsid=""
@@ -41,10 +42,151 @@ function curl_tester {
     curl --silent --show-error --fail --insecure --location --user "tester:$passwd" "$@"
 }
 
+# Print only the HTTP status of a request
+function http_status {
+    curl --silent --insecure --output /dev/null --write-out '%{http_code}' "$@"
+}
+
+# Succeed if dCache refused the request: 401 or 403
+function denied {
+    local what="$1"
+    local status="$2"
+    echo "$what: HTTP $status"
+    [ "$status" = 401 ] || [ "$status" = 403 ]
+}
+
+# Run a command in the admin interface of dCache, with the SSH key of root
+function admin {
+    sudo ssh -n -i /root/.ssh/id_ed25519 -p 22224 -o "StrictHostKeyChecking no" admin@localhost "$1"
+}
+
+# All domains of dCache run. systemd manages them, as dcache@<domain>.service;
+# 'dcache status' refuses to work then.
+function test_services {
+    local units
+    units=$(systemctl list-units --all --plain --no-legend 'dcache@*.service') || return 1
+    echo "$units"
+    if [ -z "$units" ]; then
+        echo "There are no dCache services."
+        return 1
+    fi
+    # The columns are: unit, load, active, sub and description
+    if awk '$3 != "active" || $4 != "running"' <<< "$units" | grep -q .; then
+        echo "Not all dCache services are running."
+        return 1
+    fi
+}
+
+# The pools are open for transfers
+function test_pools {
+    local pools=(pool1)
+    local pool
+    [ -n "$hsmbase" ] && pools+=(tapepool1)
+    for pool in "${pools[@]}"; do
+        admin "\\s $pool info" > "$work/info" || return 1
+        if ! grep -q -E 'State *: *OPEN' "$work/info"; then
+            echo "$pool is not open:"
+            cat "$work/info"
+            return 1
+        fi
+        echo "$pool is open."
+    done
+}
+
+# dcache_aio.sh signs the host certificate with a CA that the system trusts,
+# so clients don't need --insecure
+function test_trusted_cert {
+    curl --silent --show-error --output /dev/null "$webdav/" &&
+    curl --silent --show-error --output /dev/null "https://localhost:3880/"
+}
+
+# Without the right password, or outside its home directory, tester can't do anything.
+# After a few such errors within 10 seconds, the WebDAV door blocks the client for 20 seconds
+# with HTTP 429 (webdav.limits.error.*). So wait 11 seconds before each request, which
+# resets the counter, and run this test after the other WebDAV tests.
+function test_access_denied {
+    local result=0
+    sleep 11
+    denied "Wrong password" \
+        "$(http_status --user "tester:wrong-$passwd" "$webdav/home/tester/")" || result=1
+    sleep 11
+    denied "Upload without password" \
+        "$(http_status --upload-file "$work/test.bin" "$webdav/home/tester/ci-anonymous-$run.bin")" || result=1
+    sleep 11
+    denied "Upload outside /home/tester" \
+        "$(http_status --user "tester:$passwd" --upload-file "$work/test.bin" "$webdav/home/ci-outside-$run.bin")" || result=1
+    return "$result"
+}
+
 function test_webdav {
     curl_tester --output /dev/null --upload-file "$work/test.bin" "$webdav/home/tester/ci-webdav-$run.bin" &&
     curl_tester --output "$work/webdav.bin" "$webdav/home/tester/ci-webdav-$run.bin" &&
     cmp "$work/test.bin" "$work/webdav.bin"
+}
+
+# Create a directory, rename a file in it, list it, and delete both
+function test_webdav_dirs {
+    local dir="$webdav/home/tester/ci-dir-$run"
+    curl_tester --output /dev/null --request MKCOL "$dir" &&
+    curl_tester --output /dev/null --upload-file "$work/test.bin" "$dir/a.bin" &&
+    curl_tester --output /dev/null --request MOVE --header "Destination: $dir/b.bin" "$dir/a.bin" &&
+    curl_tester --request PROPFIND --header "Depth: 1" "$dir" > "$work/propfind" || return 1
+    if ! grep -q 'b\.bin' "$work/propfind" || grep -q 'a\.bin' "$work/propfind"; then
+        echo "After the move, the directory doesn't contain just b.bin:"
+        cat "$work/propfind"
+        return 1
+    fi
+    curl_tester --output /dev/null --request DELETE "$dir/b.bin" &&
+    curl_tester --output /dev/null --request DELETE "$dir" &&
+    [ "$(http_status --user "tester:$passwd" "$dir/")" = 404 ]
+}
+
+# dCache gives the Adler-32 checksum that the pool computed during the upload
+function test_checksum {
+    local url="$webdav/home/tester/ci-checksum-$run.bin"
+    local expected
+    local actual
+    expected=$(python3 -c 'import sys, zlib; print("%08x" % zlib.adler32(open(sys.argv[1], "rb").read()))' \
+        "$work/test.bin") || return 1
+    curl_tester --output /dev/null --upload-file "$work/test.bin" "$url" &&
+    curl_tester --output /dev/null --dump-header "$work/headers" --header "Want-Digest: adler32" "$url" ||
+        return 1
+    actual=$(tr -d '\r' < "$work/headers" | sed -n 's/^digest: *adler32=//Ip' | cut -d , -f 1)
+    echo "Adler-32 of the file: $expected, according to dCache: ${actual:-none}"
+    [ "${actual,,}" = "$expected" ]
+}
+
+# The API of the frontend knows the user, and lists the file that test_webdav uploaded
+function test_frontend_api {
+    curl_tester "$api/user" > "$work/user.json" &&
+    python3 -c '
+import json, sys
+user = json.load(open(sys.argv[1]))
+print("status:", user.get("status"), "username:", user.get("username"))
+sys.exit(user.get("status") != "AUTHENTICATED" or user.get("username") != "tester")
+' "$work/user.json" &&
+    curl_tester "$api/namespace/home/tester?children=true" > "$work/children.json" &&
+    python3 -c '
+import json, sys
+names = [child.get("fileName") for child in json.load(open(sys.argv[1])).get("children", [])]
+print(len(names), "entries in /home/tester")
+sys.exit(sys.argv[2] not in names)
+' "$work/children.json" "ci-webdav-$run.bin"
+}
+
+# A macaroon that only allows downloads and listing: it can download the file that
+# test_webdav uploaded, without a password, but not upload a file
+function test_macaroon {
+    local macaroon
+    macaroon=$(curl_tester --request POST --header "Content-Type: application/macaroon-request" \
+        --data '{"caveats": ["activity:DOWNLOAD,LIST"], "validity": "PT10M"}' "$webdav/home/tester/" |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["macaroon"])') || return 1
+    curl --silent --show-error --fail --insecure --header "Authorization: Bearer $macaroon" \
+        --output "$work/macaroon.bin" "$webdav/home/tester/ci-webdav-$run.bin" &&
+    cmp "$work/test.bin" "$work/macaroon.bin" || return 1
+    denied "Upload with a download-only macaroon" \
+        "$(http_status --header "Authorization: Bearer $macaroon" --upload-file "$work/test.bin" \
+            "$webdav/home/tester/ci-macaroon-$run.bin")"
 }
 
 function test_dcacheview {
@@ -102,8 +244,7 @@ function test_tape_stage {
     # The file can be on fake tape just before the pool marks its own copy as cached.
     # Until then, 'rep rm' refuses to remove it, so try again.
     for ((i = 0; i < 30; i++)); do
-        sudo ssh -n -i /root/.ssh/id_ed25519 -p 22224 -o "StrictHostKeyChecking no" admin@localhost \
-            "\\s tapepool1 rep rm $tape_pnfsid"
+        admin "\\s tapepool1 rep rm $tape_pnfsid"
         ada-cli --no-verify longlist "$path" | tee "$work/longlist"
         # -w, because ONLINE_AND_NEARLINE means that there is still a copy on disk
         if grep -q -w NEARLINE "$work/longlist"; then
@@ -120,7 +261,14 @@ function test_tape_stage {
     cmp "$work/test.bin" "$work/tape.bin"
 }
 
+check "All dCache domains run" test_services
+check "The pools are open" test_pools
+check "The system trusts the host certificate" test_trusted_cert
 check "Upload and download with WebDAV" test_webdav
+check "Directories, move and delete with WebDAV" test_webdav_dirs
+check "Adler-32 checksum" test_checksum
+check "Frontend API" test_frontend_api
+check "Download with a macaroon" test_macaroon
 check "dCacheView answers" test_dcacheview
 check "Ada" test_ada
 check "Rclone" test_rclone
@@ -128,6 +276,7 @@ if [ -n "$hsmbase" ]; then
     check "Flush to fake tape" test_tape_flush
     check "Stage from fake tape" test_tape_stage
 fi
+check "Access is denied without permission" test_access_denied
 
 echo
 if [ "$failures" -gt 0 ]; then
