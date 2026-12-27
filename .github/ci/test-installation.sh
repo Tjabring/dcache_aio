@@ -8,6 +8,7 @@
 # With a fake tape directory (--hsmbase), it also checks that a file written
 # to /home/tester/tape arrives there, and that dCache stages it when the copy on disk is gone.
 # It uploads a few test files to /home/tester, with a new name on every run.
+# The xrootd, dCap and FTP doors only listen on localhost, and are read-only.
 
 set -uo pipefail
 
@@ -210,10 +211,66 @@ function test_rclone {
     cmp "$work/test.bin" "$work/rclone.bin"
 }
 
+# The doors for xrootd, dCap and FTP are read-only: download the file that test_webdav
+# uploaded, and check that an upload is refused. A client that hangs counts as a failure.
+function refused {
+    local status
+    "$@"
+    status=$?
+    if [ "$status" -eq 0 ]; then
+        echo "The upload worked, but the door should be read-only."
+        return 1
+    elif [ "$status" -eq 124 ]; then
+        echo "The upload didn't finish within the time limit."
+        return 1
+    fi
+    echo "Upload refused, as it should be."
+}
+
+function test_xrootd {
+    local url="root://localhost:1094//home/tester"
+    if ! command -v xrdcp > /dev/null; then
+        echo "xrdcp is not installed."
+        return 1
+    fi
+    timeout 120 xrdcp --nopbar --force "$url/ci-webdav-$run.bin" "$work/xrootd.bin" &&
+    cmp "$work/test.bin" "$work/xrootd.bin" &&
+    refused timeout 120 xrdcp --nopbar "$work/test.bin" "$url/ci-xrootd-$run.bin"
+}
+
+function test_dcap {
+    local url="dcap://localhost:22125/home/tester"
+    if ! command -v dccp > /dev/null; then
+        echo "dccp is not installed."
+        return 1
+    fi
+    timeout 120 dccp "$url/ci-webdav-$run.bin" "$work/dcap.bin" &&
+    cmp "$work/test.bin" "$work/dcap.bin" &&
+    refused timeout 120 dccp "$work/test.bin" "$url/ci-dcap-$run.bin"
+}
+
+# %2F makes the path absolute; otherwise curl takes it relative to the home directory
+function test_ftp {
+    local url="ftp://localhost:22126/%2Fhome/tester"
+    timeout 120 curl --silent --show-error --user "tester:$passwd" --output "$work/ftp.bin" \
+        "$url/ci-webdav-$run.bin" &&
+    cmp "$work/test.bin" "$work/ftp.bin" &&
+    refused timeout 120 curl --silent --show-error --user "tester:$passwd" --upload-file "$work/test.bin" \
+        "$url/ci-ftp-$run.bin"
+}
+
 # The pool flushes the file to the fake tape directory after a while
 function test_tape_flush {
     local file
     local i
+    local pool_dir
+    # A typo in the directory would only show after 10 minutes, so compare it with the pool's.
+    # The admin interface ends its lines with \r\n.
+    pool_dir=$(admin "\\s tapepool1 hsm ls" | tr -d '\r' | awk '$1 == "directory" { print $2 }')
+    if [ "${pool_dir%/}" != "${hsmbase%/}" ]; then
+        echo "tapepool1 writes to '$pool_dir', not to '$hsmbase'. Give that directory to this script."
+        return 1
+    fi
     curl_tester --output /dev/null --upload-file "$work/test.bin" "$webdav/home/tester/tape/ci-tape-$run.bin" || return 1
     for ((i = 0; i < 60; i++)); do
         while IFS= read -r file; do
@@ -224,6 +281,8 @@ function test_tape_flush {
                 return 0
             fi
         done < <(sudo find "$hsmbase" -type f)
+        # Show that the test is still waiting: the pool checks for files to flush once a minute
+        [ $((i % 6)) -eq 5 ] && echo "Waiting for the flush ($(((i + 1) * 10)) seconds)..."
         sleep 10
     done
     echo "The file did not arrive in $hsmbase within 10 minutes. Files there:"
@@ -272,6 +331,9 @@ check "Download with a macaroon" test_macaroon
 check "dCacheView answers" test_dcacheview
 check "Ada" test_ada
 check "Rclone" test_rclone
+check "Download with xrootd (xrdcp), read-only" test_xrootd
+check "Download with dCap (dccp), read-only" test_dcap
+check "Download with FTP (curl), read-only" test_ftp
 if [ -n "$hsmbase" ]; then
     check "Flush to fake tape" test_tape_flush
     check "Stage from fake tape" test_tape_stage
